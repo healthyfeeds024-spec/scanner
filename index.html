@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Synthetic Tick Scanner</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; padding: 14px; margin: 0; }
+    .card { background: #1e293b; border-radius: 12px; padding: 12px; margin-bottom: 10px; }
+    select, input, button { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 15px; margin-top: 6px; box-sizing: border-box; }
+    .row { display: flex; gap: 8px; margin-top: 8px; }
+    .btn-pause { background: #2563eb; border: none; font-weight: 700; }
+    .btn-paused { background: #d97706; border: none; font-weight: 700; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .stat { background: #0f172a; padding: 10px; border-radius: 8px; text-align: center; }
+    .big { font-size: 20px; font-weight: 700; color: #38bdf8; margin-top: 4px; }
+    .alert { background: #166534; border: 1px solid #22c55e; padding: 12px; border-radius: 8px; font-weight: 700; display: none; margin-bottom: 10px; }
+    .digits { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+    .pill { padding: 4px 7px; border-radius: 6px; font-weight: 700; font-size: 13px; background: #334155; }
+    .status { font-size: 12px; color: #fbbf24; margin-bottom: 8px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="status" id="status">Initializing...</div>
+  <div id="alertBox" class="alert"></div>
+
+  <div class="card">
+    <label>Synthetic Index</label>
+    <select id="symbol">
+      <option value="R_100">Volatility 100 (R_100)</option>
+      <option value="R_75">Volatility 75 (R_75)</option>
+      <option value="R_10">Volatility 10 (R_10)</option>
+      <option value="1HZ100V">Volatility 100 (1s)</option>
+      <option value="1HZ75V">Volatility 75 (1s)</option>
+    </select>
+
+    <div class="row">
+      <div style="flex:1;">
+        <label>Over/Under Barrier (0–9)</label>
+        <input type="number" id="barrier" min="0" max="9" value="4" />
+      </div>
+      <div style="flex:1;">
+        <label>Alert Threshold (%)</label>
+        <input type="number" id="threshold" min="55" max="90" value="68" />
+      </div>
+    </div>
+
+    <div class="row">
+      <button id="pauseBtn" class="btn-pause">Pause Stream</button>
+      <button id="soundBtn">Sound: ON</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div>Quote: <strong id="quote">--</strong> | Last Digit: <span class="big" id="lastDigit">-</span></div>
+    <div class="digits" id="digitStream"></div>
+  </div>
+
+  <div class="grid">
+    <div class="stat"><div>Even / Odd</div><div class="big" id="evenOdd">-- / --</div></div>
+    <div class="stat"><div>Over / Under</div><div class="big" id="overUnder">-- / --</div></div>
+    <div class="stat"><div>Rise / Fall</div><div class="big" id="riseFall">-- / --</div></div>
+    <div class="stat"><div>Hottest Digit</div><div class="big" id="hotDigit">--</div></div>
+  </div>
+
+  <script>
+    const APP_ID = 1089;
+    const WINDOW = 50;
+    const HOSTS = ["ws." + "derivws.com", "frontend." + "derivws.com", "green." + "derivws.com"];
+    let ws, ticks = [], pipSize = 2, paused = false, soundOn = true, lastBeep = 0, hostIdx = 0;
+
+    function beep() {
+      if (!soundOn || Date.now() - lastBeep < 5000) return;
+      lastBeep = Date.now();
+      try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        osc.frequency.value = 880;
+        osc.connect(ctx.destination);
+        osc.start();
+        setTimeout(() => osc.stop(), 180);
+      } catch (e) {}
+    }
+
+    function connect() {
+      if (ws) { ws.onclose = null; ws.close(); }
+      ticks = [];
+      const sym = document.getElementById('symbol').value;
+      const host = HOSTS[hostIdx % HOSTS.length];
+      document.getElementById('status').textContent = `Connecting to ${host} (${sym})...`;
+
+      const url = "wss://" + host + "/websockets/v3?app_id=" + APP_ID;
+      ws = new WebSocket(url);
+
+      ws.onopen = () => {
+        document.getElementById('status').style.color = '#4ade80';
+        document.getElementById('status').textContent = `LIVE: ${sym} via ${host}`;
+        ws.send(JSON.stringify({ ticks: sym, subscribe: 1 }));
+      };
+
+      ws.onmessage = (msg) => {
+        if (paused) return;
+        const data = JSON.parse(msg.data);
+        if (data.error) {
+          document.getElementById('status').textContent = `Error: ${data.error.message}`;
+          return;
+        }
+        if (!data.tick) return;
+        pipSize = data.tick.pip_size ?? pipSize;
+        const formatted = Number(data.tick.quote).toFixed(pipSize);
+        const lastDigit = Number(formatted.slice(-1));
+
+        ticks.push({ quote: Number(data.tick.quote), digit: lastDigit });
+        if (ticks.length > WINDOW) ticks.shift();
+        updateUI(formatted, lastDigit);
+      };
+
+      ws.onclose = (e) => {
+        hostIdx++;
+        document.getElementById('status').style.color = '#fbbf24';
+        document.getElementById('status').textContent = `Closed (Code ${e.code}) on ${host}. Trying next...`;
+        setTimeout(connect, 2000);
+      };
+    }
+
+    function updateUI(formatted, lastDigit) {
+      document.getElementById('quote').textContent = formatted;
+      document.getElementById('lastDigit').textContent = lastDigit;
+
+      const barrier = Number(document.getElementById('barrier').value);
+      const limit = Number(document.getElementById('threshold').value);
+      let even = 0, over = 0, under = 0, rise = 0, fall = 0;
+      const counts = Array(10).fill(0);
+
+      ticks.forEach((t, i) => {
+        if (t.digit % 2 === 0) even++;
+        if (t.digit > barrier) over++;
+        if (t.digit < barrier) under++;
+        counts[t.digit]++;
+        if (i > 0) {
+          if (t.quote > ticks[i - 1].quote) rise++;
+          else if (t.quote < ticks[i - 1].quote) fall++;
+        }
+      });
+
+      const n = ticks.length;
+      const evenPct = Math.round((even / n) * 100);
+      const oddPct = 100 - evenPct;
+      const overPct = Math.round((over / n) * 100);
+      const underPct = Math.round((under / n) * 100);
+      const moves = Math.max(1, n - 1);
+      const risePct = Math.round((rise / moves) * 100);
+      const maxCount = Math.max(...counts);
+      const hot = counts.indexOf(maxCount);
+
+      document.getElementById('evenOdd').textContent = `${evenPct}% / ${oddPct}%`;
+      document.getElementById('overUnder').textContent = `${overPct}% / ${underPct}%`;
+      document.getElementById('riseFall').textContent = `${risePct}% / ${100 - risePct}%`;
+      document.getElementById('hotDigit').textContent = `${hot} (${Math.round((maxCount / n) * 100)}%)`;
+
+      document.getElementById('digitStream').innerHTML = ticks.slice(-15)
+        .map(t => `<span class="pill">${t.digit}</span>`).join('');
+
+      const alertBox = document.getElementById('alertBox');
+      if (n >= 25 && (evenPct >= limit || oddPct >= limit || overPct >= limit || underPct >= limit)) {
+        alertBox.style.display = 'block';
+        alertBox.textContent = `Signal Alert (${limit}%+ hit on ${n} ticks)`;
+        if (navigator.vibrate) navigator.vibrate(200);
+        beep();
+      } else {
+        alertBox.style.display = 'none';
+      }
+    }
+
+    document.getElementById('pauseBtn').onclick = () => {
+      paused = !paused;
+      const btn = document.getElementById('pauseBtn');
+      btn.textContent = paused ? 'Resume Stream' : 'Pause Stream';
+      btn.className = paused ? 'btn-paused' : 'btn-pause';
+    };
+
+    document.getElementById('soundBtn').onclick = () => {
+      soundOn = !soundOn;
+      document.getElementById('soundBtn').textContent = `Sound: ${soundOn ? 'ON' : 'OFF'}`;
+    };
+
+    document.getElementById('symbol').addEventListener('change', connect);
+    connect();
+  </script>
+</body>
+</html>
